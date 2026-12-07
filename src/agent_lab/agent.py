@@ -14,11 +14,16 @@ from jsonschema.exceptions import ValidationError
 
 from .contracts import (
     CancellationToken,
+    Decision,
     FinalAnswer,
     Message,
     Model,
+    ModelStreamError,
+    ModelStreamErrorKind,
     RetryPolicy,
     RunResult,
+    StreamingModel,
+    TextDeltaHandler,
     Tool,
     ToolCall,
     ToolCallBatch,
@@ -29,6 +34,7 @@ from .contracts import (
     ToolResult,
 )
 from .registry import RegisteredTool, ToolRegistry, ToolSource
+from .tracing import RunTraceHandler
 
 type Deadline = float | None
 
@@ -57,6 +63,10 @@ class AgentTimeoutError(TimeoutError):
 
 class AgentCancelledError(RuntimeError):
     """Raised when a caller requests cooperative cancellation."""
+
+    def __init__(self, message: str, *, partial_text: str = "") -> None:
+        super().__init__(message)
+        self.partial_text = partial_text
 
 
 class ToolPermissionDeniedError(PermissionError):
@@ -119,10 +129,14 @@ class Agent:
         *,
         timeout: float | None = None,
         cancellation_token: CancellationToken | None = None,
+        on_text_delta: TextDeltaHandler | None = None,
+        on_run_trace: RunTraceHandler | None = None,
     ) -> RunResult:
         """Run until the model answers or a control boundary stops execution."""
         if timeout is not None and timeout < 0:
             raise ValueError("timeout must not be negative")
+        if on_run_trace is not None:
+            raise NotImplementedError("Implement structured run tracing in lesson 15")
 
         deadline = None if timeout is None else self._clock() + timeout
         self._raise_if_stopped(deadline, cancellation_token)
@@ -132,7 +146,18 @@ class Agent:
         # agent 最多循环次数
         for step in range(self._max_steps):
             self._raise_if_stopped(deadline, cancellation_token)
-            decision = self._model.decide(history, self._tool_registry.definitions())
+            # 如果 on_text_delta 为 None，则使用普通的 decide 方法，否则使用 decide_streaming 方法
+            if on_text_delta is None:
+                decision = self._model.decide(
+                    history,
+                    self._tool_registry.definitions(),
+                )
+            else:
+                decision = self._decide_streaming(
+                    history,
+                    on_text_delta,
+                    cancellation_token,
+                )
             self._raise_if_stopped(deadline, cancellation_token)
 
             # 如果已经完成了任务，直接返回
@@ -218,6 +243,29 @@ class Agent:
                     )
 
         raise StepLimitExceeded("Step limit exceeded")
+
+    def _decide_streaming(
+        self,
+        history: list[Message],
+        on_text_delta: TextDeltaHandler,
+        cancellation_token: CancellationToken | None,
+    ) -> Decision:
+        """Use a StreamingModel without moving stream parsing into the Harness."""
+        if not isinstance(self._model, StreamingModel):
+            raise TypeError("on_text_delta requires a StreamingModel")
+        try:
+            return self._model.decide_stream(
+                history,
+                self._tool_registry.definitions(),
+                on_text_delta=on_text_delta,
+                cancellation_token=cancellation_token,
+            )
+        except ModelStreamError as error:
+            if error.kind is ModelStreamErrorKind.CANCELLED:
+                raise AgentCancelledError(
+                    str(error), partial_text=error.partial_text
+                ) from error
+            raise
 
     def _execute_tool_call_batch(
         self,

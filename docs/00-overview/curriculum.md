@@ -2,7 +2,7 @@
 
 > **文档类型**：课程地图  
 > **维护规则**：本文件是唯一的完整课程顺序  
-> **导航**：[文档中心](../README.md) · [项目流程图](project-flow.md) · [学习方法](course-method.md) · [当前课程](../03-providers/13-parallel-tool-calls.md)
+> **导航**：[文档中心](../README.md) · [项目流程图](project-flow.md) · [学习方法](course-method.md) · [当前课程](../03-providers/15-run-trace.md)
 
 ## 1. 学习目标
 
@@ -138,15 +138,15 @@ Agent 增加一种能力时，必须同时回答：谁可以触发它、如何�
 - [x] [第 10 课](../03-providers/10-provider-adapter.md)：Provider Adapter——将项目消息翻译为供应商请求；
 - [x] [第 11 课](../03-providers/11-deepseek-transport.md)：DeepSeek 基础调用、配置、超时、错误映射和用量记录；
 - [x] [第 12 课](../03-providers/12-function-calling.md)：Function Calling——工具 Schema、`call_id` 和结果关联；
-- [>] [第 13 课](../03-providers/13-parallel-tool-calls.md)：一次返回多个工具调用时的顺序与并行策略；
-- [ ] 第 14 课：流式响应、取消、部分输出和连接中断；
-- [ ] 第 15 课：运行状态与完整轨迹——决策、工具调用、结束原因和用量；
+- [x] [第 13 课](../03-providers/13-parallel-tool-calls.md)：一次返回多个工具调用时的顺序与并行策略；
+- [x] [第 14 课](../03-providers/14-streaming-responses.md)：流式响应、取消、部分输出和连接中断；
+- [>] [第 15 课](../03-providers/15-run-trace.md)：运行状态与完整轨迹——决策、工具调用、结束原因和用量；
 - [ ] 第 16 课：模型调用、工具调用、Token、金额和时间预算；
 - [ ] 第 17 课：OpenAI 备用 Adapter 与 Provider 契约测试；
 - [ ] 第 18 课：模型选择、Thinking 模式、成本/质量/延迟路由。
 
-此阶段会修复当前教学消息结构的已知简化：工具调用不仅要记录结果，还要记录 assistant 发出
-的调用、调用 ID、参数、Provider 结束原因和 Token 用量。
+消息历史已经记录 assistant 发出的工具调用、调用 ID、参数和工具结果。第 15 课在历史旁增加
+结构化运行轨迹，用于记录决策、工具结果归并、运行结束原因和已观察到的 Token 用量。
 
 验收项目：同一个 Agent 核心可以通过配置切换 DeepSeek/OpenAI；单元测试不访问网络，手动
 冒烟测试才使用 `.env` 中的 Key。
@@ -363,10 +363,24 @@ Desktop 是已有 Agent 能力的控制面，不应该成为第二套 Agent 状�
 ## 10. 当前学习位置
 
 ```text
-已完成：环境、ReAct、可靠工具系统、LLM 基本词汇、Provider Adapter、DeepSeek Transport、单 Function Call 关联
-进行中：第 13 课——多个工具调用的顺序与并行策略
-下一课：第 14 课——流式响应、取消、部分输出和连接中断
+已完成：第 1～14 课，包括 DeepSeek 同步流式响应、协作式取消和完整 Decision 解析
+进行中：第 15 课——运行状态与完整轨迹
+下一课：第 16 课——模型、工具、Token、金额和时间预算
 ```
 
 当前不需要预习多 Agent、向量数据库、Temporal 或 WASI。先把本地单 Agent 的每一条边界建立
 清楚，后续架构才不会变成概念堆叠。
+
+## 11. 后续动手教程
+
+沿用一个本地学习助手，按课序逐步加入模型决策、外部工具与可复用任务说明。每个教程都包含
+文件清单、逐步实现、失败示例、离线验证命令和完成标准。
+
+| 课程 | 亲手实现 | 验收目标 |
+| --- | --- | --- |
+| [第 15 课](../03-providers/15-run-trace.md) | 用 `Agent`、`ScriptedModel` 和 `CalculatorTool` 装配一个可运行的计算助手，接入运行轨迹 | 离线输入 `2 * (3 + 4)`，得到 `14`，并能沿轨迹定位工具提议、执行结果和最终回答 |
+| 第 19～20 课 | 写一个本地 MCP Server，公开一个查询课程目录的只读工具，再用 Client 将该工具接入 Agent 的 `ToolRegistry` | 使用固定课程数据验证工具发现、成功查询、错误参数和未知课号 |
+| 第 24～26 课 | 从一个 `SKILL.md` 写起，描述选择课程资料与组织回答的步骤，再接入扫描和按需加载 | 命中任务时加载正文，其他任务只保留摘要，离线测试能观察到实际加载行为 |
+
+资料核对日期为 2026-12-07。MCP Server 按官方教程组织，Skill 包使用 Agent Skills 格式。
+[MCP Server 教程](https://modelcontextprotocol.io/docs/develop/build-server) · [Agent Skills 规范](https://agentskills.io/specification)

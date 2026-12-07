@@ -8,27 +8,30 @@
 | 项目 | 内容 |
 | --- | --- |
 | 当前阶段 | 阶段 3：模型 Provider |
-| 当前课程 | [第 13 课：多个工具调用的顺序与并行策略](03-providers/13-parallel-tool-calls.md) |
-| 已完成 | 环境、ReAct、可靠工具系统、LLM 基本词汇、Provider Adapter、DeepSeek Transport、单 Function Call 关联 |
-| 下一课 | 第 14 课：流式响应、取消、部分输出和连接中断 |
+| 当前课程 | [第 15 课：运行状态与完整轨迹](03-providers/15-run-trace.md) |
+| 最近完成 | [第 14 课：流式响应、取消、部分输出和连接中断](03-providers/14-streaming-responses.md) |
+| 已完成 | 第 1～14 课，涵盖 ReAct、可靠工具系统、模型 Provider、工具调用与同步流式响应 |
+| 下一课 | 第 16 课：模型、工具、Token、金额和时间预算 |
+| 后续实战 | [Agent、MCP Server 与 Skill 教程安排](00-overview/curriculum.md#11-后续动手教程) |
 
 运行当前验收：
 
 ```bash
-uv run pytest
+uv run pytest --ignore=tests/test_run_trace.py
+uv run pytest tests/test_run_trace.py
 uv run ruff check .
 uv run ruff format --check .
 ```
+
+第 15 课的用例预期停在待实现的轨迹入口。完成练习后用 `uv run pytest` 运行全量测试。
 
 ## 从哪里开始
 
 1. 先读[系统课程总纲](00-overview/curriculum.md)，了解整体目标和当前阶段；
 2. 查看[项目流程图](00-overview/project-flow.md)，理解当前代码已经形成的完整链路；
-3. 阅读当前课程文档，理解“为什么需要这个功能”；
-4. 运行测试观察失败；
-5. 完成练习后再次运行测试；
-6. 让我进行代码审阅，确认实现和回归测试通过；
-7. 开始下一课时，先补充本课思考题参考答案并更新项目流程图，再进入新课。
+3. 回顾[第 14 课思考题答案](03-providers/14-streaming-responses.md#18-思考题参考答案)，确认如何区分成功、取消和中断；
+4. 跟着[第 15 课计算助手练习](03-providers/15-run-trace.md#2-先运行一个离线计算助手)运行现有 Agent，再补上结构化轨迹；
+5. 开始第 16 课前，先验收第 15 课并回顾思考题。
 
 ## 目录结构
 
@@ -57,7 +60,9 @@ docs/
     ├── 10-provider-adapter.md
     ├── 11-deepseek-transport.md
     ├── 12-function-calling.md
-    └── 13-parallel-tool-calls.md
+    ├── 13-parallel-tool-calls.md
+    ├── 14-streaming-responses.md
+    └── 15-run-trace.md
 ```
 
 未来阶段只在真正开始时创建目录，避免出现大量空目录。
@@ -93,7 +98,9 @@ docs/
 - [第 10 课：Provider Adapter 与协议映射](03-providers/10-provider-adapter.md) — 已完成
 - [第 11 课：DeepSeek 基础调用与 Transport 边界](03-providers/11-deepseek-transport.md) — 已完成
 - [第 12 课：Function Calling 与调用关联](03-providers/12-function-calling.md) — 已完成
-- [第 13 课：多个工具调用的顺序与并行策略](03-providers/13-parallel-tool-calls.md) — 进行中
+- [第 13 课：多个工具调用的顺序与并行策略](03-providers/13-parallel-tool-calls.md) — 已完成
+- [第 14 课：流式响应、取消、部分输出和连接中断](03-providers/14-streaming-responses.md) — 已完成
+- [第 15 课：运行状态与完整轨迹](03-providers/15-run-trace.md) — 进行中
 
 ## 文档约定
 

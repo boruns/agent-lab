@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+from json import JSONDecodeError
 from math import isfinite
 from os import environ
 from typing import Any, Protocol, cast
@@ -123,8 +124,20 @@ class SDKResponse(Protocol):
     def model_dump(self, *, mode: str) -> dict[str, Any]: ...
 
 
+class SDKStreamEvent(Protocol):
+    def model_dump(self, *, mode: str) -> dict[str, Any]: ...
+
+
+class SDKStream(Protocol):
+    def __iter__(self) -> SDKStream: ...
+
+    def __next__(self) -> SDKStreamEvent: ...
+
+    def close(self) -> None: ...
+
+
 class ResponsesResource(Protocol):
-    def create(self, **payload: Any) -> SDKResponse: ...
+    def create(self, **payload: Any) -> SDKResponse | SDKStream: ...
 
 
 class ResponsesClient(Protocol):
@@ -186,6 +199,34 @@ def _classify_status(status_code: int) -> tuple[ProviderErrorKind, bool]:
             return ProviderErrorKind.UNKNOWN, False
 
 
+def _map_sdk_error(error: openai.APIError) -> ProviderTransportError:
+    if isinstance(error, openai.APITimeoutError):
+        return ProviderTransportError(
+            "DeepSeek API request timed out",
+            kind=ProviderErrorKind.TIMEOUT,
+            retryable=True,
+        )
+    if isinstance(error, openai.APIConnectionError):
+        return ProviderTransportError(
+            "Could not connect to the DeepSeek API",
+            kind=ProviderErrorKind.CONNECTION,
+            retryable=True,
+        )
+    if isinstance(error, openai.APIStatusError):
+        kind, retryable = _classify_status(error.status_code)
+        return ProviderTransportError(
+            f"DeepSeek API returned HTTP {error.status_code}",
+            kind=kind,
+            retryable=retryable,
+            status_code=error.status_code,
+        )
+    return ProviderTransportError(
+        "DeepSeek SDK returned an unknown API error",
+        kind=ProviderErrorKind.UNKNOWN,
+        retryable=False,
+    )
+
+
 class DeepSeekResponsesTransport:
     """Call an SDK client and return plain JSON-compatible mappings."""
 
@@ -199,39 +240,56 @@ class DeepSeekResponsesTransport:
         self._record_call = record_call
 
     def create_response(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
-        try:
-            response = self._client.responses.create(**dict(payload))
-        except openai.APITimeoutError as error:
-            raise ProviderTransportError(
-                "DeepSeek API request timed out",
-                kind=ProviderErrorKind.TIMEOUT,
-                retryable=True,
-            ) from error
-        except openai.APIConnectionError as error:
-            raise ProviderTransportError(
-                "Could not connect to the DeepSeek API",
-                kind=ProviderErrorKind.CONNECTION,
-                retryable=True,
-            ) from error
-        except openai.APIStatusError as error:
-            kind, retryable = _classify_status(error.status_code)
-            raise ProviderTransportError(
-                f"DeepSeek API returned HTTP {error.status_code}",
-                kind=kind,
-                retryable=retryable,
-                status_code=error.status_code,
-            ) from error
-        except openai.APIError as error:
-            raise ProviderTransportError(
-                "DeepSeek SDK returned an unknown API error",
-                kind=ProviderErrorKind.UNKNOWN,
-                retryable=False,
-            ) from error
-
+        response = cast(SDKResponse, self._create(payload))
         result = response.model_dump(mode="json")
         if not isinstance(result, Mapping):
             raise _protocol_error("Response must be a mapping")
+        self._record_response(result)
+        return result
 
+    def stream_response(
+        self,
+        payload: Mapping[str, Any],
+    ) -> Generator[Mapping[str, Any], None, None]:
+        """Normalize SDK stream events and always release the connection."""
+        sdk_stream = cast(SDKStream, self._create(payload))
+        try:
+            while True:
+                try:
+                    sdk_event = next(sdk_stream)
+                except StopIteration:
+                    return
+                except openai.APIError as error:
+                    raise _map_sdk_error(error) from error
+                except JSONDecodeError as error:
+                    raise _protocol_error(
+                        "Stream event data must be valid JSON"
+                    ) from error
+
+                dump = getattr(sdk_event, "model_dump", None)
+                if not callable(dump):
+                    raise _protocol_error("Stream event must be an SDK event object")
+                event = dump(mode="json")
+                if not isinstance(event, Mapping):
+                    raise _protocol_error("Stream event must be a mapping")
+                if event.get("type") == "response.completed":
+                    response = event.get("response")
+                    if not isinstance(response, Mapping):
+                        raise _protocol_error(
+                            "Completed stream event must contain a response"
+                        )
+                    self._record_response(response)
+                yield event
+        finally:
+            sdk_stream.close()
+
+    def _create(self, payload: Mapping[str, Any]) -> SDKResponse | SDKStream:
+        try:
+            return self._client.responses.create(**dict(payload))
+        except openai.APIError as error:
+            raise _map_sdk_error(error) from error
+
+    def _record_response(self, result: Mapping[str, Any]) -> None:
         response_id = _required_string(result, "id")
         model = _required_string(result, "model")
         usage = result.get("usage")
@@ -269,8 +327,6 @@ class DeepSeekResponsesTransport:
         if self._record_call is not None:
             self._record_call(record)
 
-        return result
-
 
 def build_deepseek_transport(
     settings: DeepSeekSettings,
@@ -284,7 +340,7 @@ def build_deepseek_transport(
         timeout=settings.timeout,
         max_retries=0,  # 禁止重试，明确由上层来重试
     )
-    # The SDK's overloads are wider than our synchronous, non-streaming protocol.
+    # The SDK's overloads are wider than our synchronous protocol.
     typed_client = cast(ResponsesClient, client)
     return DeepSeekResponsesTransport(
         client=typed_client,

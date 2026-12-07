@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from threading import Event
 from typing import Any, Literal, Protocol, Self, runtime_checkable
 
 type Role = Literal["user", "assistant", "tool"]
+type TextDeltaHandler = Callable[[str], None]
 
 
 class ToolErrorKind(StrEnum):
@@ -158,6 +159,33 @@ class FinalAnswer:
 type Decision = ToolCall | ToolCallBatch | FinalAnswer
 
 
+class ModelStreamErrorKind(StrEnum):
+    """Stable reasons why a model stream ended without a usable decision."""
+
+    CANCELLED = "cancelled"
+    INCOMPLETE = "incomplete"
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"
+    PROTOCOL = "protocol"
+
+
+class ModelStreamError(RuntimeError):
+    """A failed stream together with text already shown to the caller."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: ModelStreamErrorKind,
+        partial_text: str,
+        retryable: bool,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.partial_text = partial_text
+        self.retryable = retryable
+
+
 @dataclass(frozen=True)
 class ToolDefinition:
     name: str
@@ -172,6 +200,22 @@ class Model(Protocol):
         tools: Sequence[ToolDefinition],
     ) -> Decision:
         """Choose a tool call or return a final answer."""
+        ...
+
+
+@runtime_checkable
+class StreamingModel(Model, Protocol):
+    """Optional model capability for incremental visible text."""
+
+    def decide_stream(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolDefinition],
+        *,
+        on_text_delta: TextDeltaHandler,
+        cancellation_token: CancellationToken | None = None,
+    ) -> Decision:
+        """Stream visible text and return one complete model decision."""
         ...
 
 

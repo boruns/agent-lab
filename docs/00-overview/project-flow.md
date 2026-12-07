@@ -1,28 +1,32 @@
 # Agent Lab 项目流程图
 
-> **文档类型**：当前实现的端到端运行视图  
-> **已验收范围**：第 1～12 课  
-> **当前脚手架**：第 13 课——多个工具调用的顺序与并行策略  
-> **最后核验日期**：2026-10-28  
-> **导航**：[文档中心](../README.md) · [课程总纲](curriculum.md) · [当前课程](../03-providers/13-parallel-tool-calls.md)
+> **文档类型**：当前实现的端到端运行视图
+> **已验收范围**：第 1～14 课
+> **当前脚手架**：第 15 课运行状态与完整轨迹
+> **最后核验日期**：2026-12-07
+> **导航**：[文档中心](../README.md) · [课程总纲](curriculum.md) · [当前课程](../03-providers/15-run-trace.md) · [最近验收](../03-providers/14-streaming-responses.md#16-验收记录)
 
 ## 1. 如何阅读这份图
 
 这份文档只描述仓库当前实际存在的代码路径，不展示尚未开始的未来架构：
 
 - “已实现”节点已经通过当前课程及此前课程的离线测试；
-- “脚手架”节点已经存在类型、测试或 `NotImplementedError`，但不能当作可用能力；
 - 完整的未来课序以[系统课程总纲](curriculum.md)为准；
 - 每次课程完成验收后，先更新这里，再开始下一课。
+
+2026-12-07 开始第 15 课前复验了第 1～14 课。当前可用路径仍返回 `RunResult` 或抛出既有错误。
+第 15 课已定义轨迹类型和可选的 `on_run_trace` 入口，传入它会停在 `NotImplementedError`。
+运行轨迹接入属于[第 15 课练习](../03-providers/15-run-trace.md)，以下主路径对应已验收代码。
 
 当前代码中各层职责：
 
 | 层 | 当前职责 |
 | --- | --- |
-| 模型 | 根据消息与工具定义提出 `FinalAnswer`、`ToolCall`，或在第 13 课完成后提出 `ToolCallBatch` |
-| Agent/Harness | 拥有循环、终止、权限、确认、参数校验、工具执行、重试和历史记录 |
-| Adapter | 在项目协议与 DeepSeek Responses API JSON 之间映射，不执行工具 |
-| Transport | 拥有 SDK Client、HTTP 超时、Provider 错误映射和 Usage 记录 |
+| 模型 | 根据消息与工具定义生成文本和工具调用提议 |
+| Agent/Harness | 选择 `decide` 或 `decide_stream`，控制循环、权限、确认、工具执行和最终历史 |
+| Adapter | 组装请求、校验流式事件并发布文本增量，用完整响应解析项目 `Decision` |
+| Transport | 持有 SDK Client，管理 HTTP 超时和流的关闭，归一化 SDK 对象并记录用量 |
+| Host | 接收 `on_text_delta` 文本回调并显示进度，可通过 `CancellationToken` 请求取消 |
 | Tool Registry | 拥有工具公开名称、Schema Validator、解析和生命周期 |
 | 工具 | 执行一个经过 Harness 允许的动作并返回 `ToolResult` |
 | 外部环境 | DeepSeek API、文件、网络服务或其他真正被工具影响的系统 |
@@ -35,22 +39,18 @@ flowchart TD
     RUN --> INIT[创建 user Message 历史]
     INIT --> STOP{取消、总超时<br/>或最大步数已触发?}
     STOP -- 是 --> CONTROL_ERROR[终止并抛出控制错误]
-    STOP -- 否 --> DEFINITIONS[Tool Registry 提供 ToolDefinition]
+    STOP -- 否 --> MODE{是否传入 on_text_delta?}
+    MODE -- 否 --> MODEL[Model.decide<br/>传入历史和 ToolDefinition]
+    MODE -- 是 --> STREAM_DISPATCH[_decide_streaming<br/>检查 StreamingModel 能力]
+    STREAM_DISPATCH --> STREAM[StreamingModel.decide_stream<br/>传入历史、ToolDefinition、回调和取消信号]
+    STREAM_DISPATCH -. 模型不支持流式 .-> CAPABILITY_ERROR[TypeError]
+    STREAM -. 流取消 .-> CONTROL_ERROR
+    STREAM -. 其他流错误 .-> STREAM_ERROR[原样传播 ModelStreamError]
 
-    DEFINITIONS --> MODEL{Model 协议实现}
-    MODEL -- 离线确定性测试 --> SCRIPTED[ScriptedModel]
-    MODEL -- 真实 Provider 路径 --> ADAPTER[DeepSeekResponsesAdapter]
-
-    ADAPTER --> BUILD[build_request<br/>项目消息映射为普通 JSON]
-    BUILD --> TRANSPORT[DeepSeekResponsesTransport]
-    TRANSPORT --> SDK[OpenAI Python SDK 边界]
-    SDK --> DEEPSEEK[DeepSeek Responses API]
-    DEEPSEEK --> SDK_RESPONSE[SDK Response]
-    SDK_RESPONSE --> NORMALIZE[Transport 转为普通 Mapping<br/>记录 response ID、模型与 Usage]
-    NORMALIZE --> PARSE[Adapter.parse_response]
-
-    SCRIPTED --> DECISION{项目 Decision}
-    PARSE --> DECISION
+    MODEL --> AFTER_MODEL{返回 Decision 后<br/>是否已取消或超时?}
+    STREAM --> AFTER_MODEL
+    AFTER_MODEL -- 是 --> CONTROL_ERROR
+    AFTER_MODEL -- 否 --> DECISION{项目 Decision}
 
     DECISION -- FinalAnswer --> FINAL_HISTORY[追加 assistant Message]
     FINAL_HISTORY --> RESULT[返回 RunResult]
@@ -62,11 +62,15 @@ flowchart TD
     LEGACY --> STOP
     LINKED --> STOP
 
-    DECISION -- ToolCallBatch<br/>第 13 课脚手架 --> BATCH_STUB[_execute_tool_call_batch<br/>当前抛出 NotImplementedError]
+    DECISION -- ToolCallBatch<br/>已实现 --> BATCH_PREFLIGHT[整批 preflight<br/>ID、Registry、权限、参数、确认]
+    BATCH_PREFLIGHT --> BATCH_POLICY{显式开启并发<br/>且整批均为 READ?}
+    BATCH_POLICY -- 否 --> BATCH_SEQUENCE[按 Provider 顺序执行]
+    BATCH_POLICY -- 是 --> BATCH_PARALLEL[有界 ThreadPoolExecutor 并发]
+    BATCH_SEQUENCE --> BATCH_MERGE[按原始调用顺序稳定归并]
+    BATCH_PARALLEL --> BATCH_MERGE
+    BATCH_MERGE --> BATCH_HISTORY[先追加全部 assistant 调用<br/>再追加全部 tool 结果]
+    BATCH_HISTORY --> STOP
 
-    TRANSPORT -. SDK 或 HTTP 失败 .-> PROVIDER_ERROR[ProviderTransportError]
-    BUILD -. 本地历史无法映射 .-> MAPPING_ERROR[ProviderMappingError]
-    PARSE -. Provider 响应不受支持 .-> RESPONSE_ERROR[UnsupportedProviderResponseError]
 ```
 
 主循环中的关键回路是：
@@ -79,6 +83,8 @@ flowchart TD
 输入的一部分；最终回答出现后循环结束。
 
 ## 3. Provider 与 Transport 边界
+
+### 3.1 非流式响应
 
 ```mermaid
 flowchart LR
@@ -100,22 +106,54 @@ flowchart LR
 
     PARSE --> ANSWER[FinalAnswer]
     PARSE --> CALL[ToolCall<br/>带原始 call_id]
-    PARSE --> BATCH[ToolCallBatch<br/>第 13 课解析脚手架]
+    PARSE --> BATCH[ToolCallBatch<br/>完整保序并拒绝重复 call_id]
 
     CLIENT -. 已知 SDK 或 HTTP 异常 .-> TRANSPORT_ERROR[稳定的 ProviderTransportError 分类]
     VALIDATE -. 响应结构错误 .-> PROTOCOL_ERROR[不可重试的 PROTOCOL 错误]
     REQUEST -. 名称或历史不合法 .-> MAP_ERROR[ProviderMappingError]
+    PARSE -. 响应结构不受支持 .-> RESPONSE_ERROR[UnsupportedProviderResponseError]
 ```
 
 SDK 类型只存在于 Transport 边界。Adapter、Agent、Registry 和工具只能看到项目自有类型或普通
 JSON 兼容数据，因此 Provider SDK 升级不会直接污染核心协议。
 
-第 12 课已经支持单个 Function Call 的双向映射：Provider 的 `call_id` 原样进入 `ToolCall`，工具
-执行后再以相同 ID 构造 `function_call_output`。第 13 课的三个待实现入口是：
+第 12 课支持单个 Function Call 的双向映射；第 13 课已经把多个调用完整解析为
+`ToolCallBatch`，执行整批 preflight，并在默认顺序或显式只读并发后稳定重放调用块与结果块。
 
-- `_parse_function_call_batch()`：解析多个调用并拒绝重复 ID；
-- `_build_batched_function_call_history()`：重放调用块与结果块；
-- `_execute_tool_call_batch()`：整批预检、调度、执行和稳定归并。
+### 3.2 同步流式响应
+
+```mermaid
+flowchart TD
+    START[DeepSeekResponsesAdapter.decide_stream] --> SETUP[检查流式 Transport 和取消信号<br/>build_request 后将 stream 设为 true]
+    SETUP --> OPEN[stream_response<br/>从 OpenAI SDK 打开 DeepSeek SSE 流]
+    OPEN --> READ[每次读取前后检查取消<br/>Transport 将 SDK 事件转为 Mapping]
+    READ --> EVENT{Adapter 校验 type 和序号后<br/>识别事件类型}
+
+    EVENT -- 非空文本 delta --> CALLBACK[缓存片段并调用 on_text_delta]
+    CALLBACK --> READ
+    EVENT -- 空文本或允许的生命周期事件 --> READ
+    EVENT -- response.completed --> PARSE[复用 parse_response<br/>核对最终文本与所发片段]
+    PARSE --> RELEASE[关闭 ProviderEventStream<br/>Transport 的 finally 关闭 SDK Stream]
+    RELEASE --> DECISION[把完整 Decision 返回 Agent]
+
+    SETUP -. 取消或能力检查失败 .-> EARLY_EXIT[ModelStreamError 或 TypeError]
+    SETUP -. 请求映射失败 .-> MAP_ERROR[ProviderMappingError]
+    OPEN -. SDK 创建错误 .-> ABORT[退出并关闭已打开的流]
+    READ -. 取消、EOF 或读取错误 .-> ABORT
+    EVENT -. 序号或类型不合法 .-> ABORT
+    EVENT -. response.incomplete 或 response.failed .-> ABORT
+    PARSE -. 完整响应不合法或文本不一致 .-> ABORT
+    CALLBACK -. Host 回调抛异常 .-> ABORT
+    ABORT --> ERROR[流错误携带 partial_text<br/>Host 回调异常原样传播]
+```
+
+Transport 在向 Adapter 交付 `response.completed` 事件前校验并记录用量。Adapter 用终止响应解析
+`FinalAnswer`、`ToolCall` 或 `ToolCallBatch`。工具参数增量随生命周期事件通过序号检查，真正的
+参数来自终止响应。Agent 收到完整调用后才进入工具执行管线，再把结果带入下一轮模型请求。
+
+收到取消信号后，Adapter 保留已发布文本并退出，Agent 将流取消转换为 `AgentCancelledError`。
+阻塞中的同步读取在返回或触发 SDK 超时后交还控制权。验证范围包括第 14 课离线测试及此前课程回归，
+详见[第 14 课验收记录](../03-providers/14-streaming-responses.md#16-验收记录)。
 
 ## 4. 单工具安全执行管线
 
@@ -160,7 +198,37 @@ flowchart TD
 幂等性。`ToolResult.failure(...)` 表示可预期的业务或执行失败，工具直接抛出的未知异常仍会终止
 当前 Agent run，不会被伪装成正常观察结果。
 
-## 5. Tool Registry 的装配与生命周期
+## 5. 批次工具执行边界
+
+```mermaid
+flowchart TD
+    BATCH[ToolCallBatch] --> IDS[验证 call_id 非空且批次内唯一]
+    IDS --> RESOLVE[解析整批 RegisteredTool]
+    RESOLVE --> PERMISSIONS[检查整批 allowed_permissions]
+    PERMISSIONS --> VALIDATE[逐项 Schema 校验]
+    VALIDATE --> INVALID[参数无效项预置 INVALID_ARGUMENTS]
+    VALIDATE --> CONFIRM[合法 WRITE 项逐项确认并生成独立幂等键]
+
+    CONFIRM --> POLICY{parallel_tool_calls 为 true<br/>且所有工具均为 READ?}
+    POLICY -- 否 --> SEQUENTIAL[按 Provider 顺序复用重试管线]
+    POLICY -- 是 --> PARALLEL[只提交合法项到有界线程池]
+    INVALID --> MERGE[保留原始索引]
+    SEQUENTIAL --> MERGE
+    PARALLEL --> MERGE
+    MERGE --> CALLS[按原顺序追加全部 assistant 调用]
+    CALLS --> RESULTS[按相同顺序追加全部 tool 结果]
+
+    IDS -. 空或重复 ID .-> FAIL_ID[ValueError]
+    RESOLVE -. 未知工具 .-> FAIL_UNKNOWN[UnknownToolError]
+    PERMISSIONS -. 未授权 .-> FAIL_PERMISSION[ToolPermissionDeniedError]
+    CONFIRM -. 缺少或拒绝确认 .-> FAIL_CONFIRM[确认错误且尚未执行任何工具]
+```
+
+批次 preflight 在任何工具运行前完成结构、工具、权限和写操作确认检查。参数错误是单项预期结果，
+不会阻止其他合法调用；未知工具、未授权和确认失败是批次级安全边界。并发完成顺序不改变历史
+顺序。工具直接抛出的意外异常仍终止 run，Harness 不承诺撤销已经提交的其他调用。
+
+## 6. Tool Registry 的装配与生命周期
 
 ```mermaid
 flowchart LR
@@ -189,7 +257,7 @@ flowchart LR
 Registry 的公开名称和生命周期属于 Host，不属于 Provider。Adapter 只编码或解码公开名称，不查询
 Registry；Agent 在真正执行前才解析工具并使用 Registry 已准备好的 Validator。
 
-## 6. 课程完成时如何维护
+## 7. 课程完成时如何维护
 
 每次课程通过验收后，按下面顺序更新本文件：
 

@@ -5,22 +5,44 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from itertools import pairwise
-from typing import Any, Protocol
+from contextlib import closing
+from itertools import count, pairwise
+from typing import Any, Protocol, runtime_checkable
 
 from .contracts import (
+    CancellationToken,
     Decision,
     FinalAnswer,
     Message,
+    ModelStreamError,
+    ModelStreamErrorKind,
+    TextDeltaHandler,
     ToolCall,
     ToolCallBatch,
     ToolDefinition,
 )
+from .deepseek import ProviderErrorKind, ProviderTransportError
 
 _PUBLIC_TOOL_NAME_PATTERN = re.compile(
     r"[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z][A-Za-z0-9_-]*)?\Z"
 )
 _PROVIDER_TOOL_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+_STREAM_LIFECYCLE_EVENTS = frozenset(
+    {
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.output_item.done",
+        "response.content_part.added",
+        "response.content_part.done",
+        "response.output_text.done",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+    }
+)
+_STREAM_TERMINAL_EVENTS = frozenset(
+    {"response.completed", "response.incomplete", "response.failed"}
+)
 
 
 class ProviderMappingError(ValueError):
@@ -40,6 +62,45 @@ class ProviderTransport(Protocol):
     ) -> Mapping[str, Any]:
         """Send one provider request and return the decoded JSON object."""
         ...
+
+
+class ProviderEventStream(Protocol):
+    """Closable stream of provider-neutral event mappings."""
+
+    def __iter__(self) -> ProviderEventStream: ...
+
+    def __next__(self) -> Mapping[str, Any]: ...
+
+    def close(self) -> None:
+        """Release the underlying HTTP response."""
+        ...
+
+
+@runtime_checkable
+class StreamingProviderTransport(ProviderTransport, Protocol):
+    """Optional transport capability for semantic streaming events."""
+
+    def stream_response(
+        self,
+        payload: Mapping[str, Any],
+    ) -> ProviderEventStream:
+        """Yield decoded event mappings and close the SDK stream on exit."""
+        ...
+
+
+def _stream_transport_error(
+    error: ProviderTransportError,
+    partial_text: str,
+) -> ModelStreamError:
+    if error.kind is ProviderErrorKind.PROTOCOL:
+        kind = ModelStreamErrorKind.PROTOCOL
+    elif error.retryable:
+        kind = ModelStreamErrorKind.INTERRUPTED
+    else:
+        kind = ModelStreamErrorKind.FAILED
+    return ModelStreamError(
+        str(error), kind=kind, partial_text=partial_text, retryable=error.retryable
+    )
 
 
 class ProviderToolNameCodec:
@@ -120,6 +181,152 @@ class DeepSeekResponsesAdapter:
         payload = self.build_request(messages, tools)
         response = self._transport.create_response(payload)
         return self.parse_response(response)
+
+    def decide_stream(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolDefinition],
+        *,
+        on_text_delta: TextDeltaHandler,
+        cancellation_token: CancellationToken | None = None,
+    ) -> Decision:
+        """Consume one semantic event stream and return its terminal decision."""
+        transport = self._transport
+        if not isinstance(transport, StreamingProviderTransport):
+            raise TypeError("decide_stream requires a StreamingProviderTransport")
+
+        fragments: list[str] = []
+
+        def check_cancelled() -> None:
+            if cancellation_token is not None and cancellation_token.is_cancelled:
+                raise ModelStreamError(
+                    "Model stream was cancelled",
+                    kind=ModelStreamErrorKind.CANCELLED,
+                    partial_text="".join(fragments),
+                    retryable=False,
+                )
+
+        check_cancelled()
+        payload = {**self.build_request(messages, tools), "stream": True}
+        check_cancelled()
+        try:
+            events = transport.stream_response(payload)
+        except ProviderTransportError as error:
+            raise _stream_transport_error(error, "") from error
+
+        with closing(events):
+            for expected_sequence in count():
+                # The next read can block, so check both sides of the read.
+                # This also checks cancellation after a text callback returns.
+                check_cancelled()
+                try:
+                    event = next(events)
+                except StopIteration:
+                    break
+                except ProviderTransportError as error:
+                    check_cancelled()
+                    raise _stream_transport_error(error, "".join(fragments)) from error
+                check_cancelled()
+
+                try:
+                    event_type = self._validate_stream_event(event, expected_sequence)
+                    if event_type in _STREAM_TERMINAL_EVENTS:
+                        return self._finish_stream(
+                            event_type, event, "".join(fragments)
+                        )
+                except UnsupportedProviderResponseError as error:
+                    raise ModelStreamError(
+                        str(error),
+                        kind=ModelStreamErrorKind.PROTOCOL,
+                        partial_text="".join(fragments),
+                        retryable=False,
+                    ) from error
+
+                if event_type == "response.output_text.delta":
+                    delta = event["delta"]
+                    if delta:
+                        fragments.append(delta)
+                        on_text_delta(delta)
+
+            check_cancelled()
+            raise ModelStreamError(
+                "Model stream ended before a terminal event",
+                kind=ModelStreamErrorKind.INTERRUPTED,
+                partial_text="".join(fragments),
+                retryable=True,
+            )
+
+    @staticmethod
+    def _validate_stream_event(event: Mapping[str, Any], expected_sequence: int) -> str:
+        if not isinstance(event, Mapping):
+            raise UnsupportedProviderResponseError("Stream event must be a mapping")
+
+        sequence = event.get("sequence_number")
+        if (
+            isinstance(sequence, bool)
+            or not isinstance(sequence, int)
+            or sequence != expected_sequence
+        ):
+            raise UnsupportedProviderResponseError(
+                f"Expected stream sequence_number {expected_sequence}, received {sequence!r}"
+            )
+
+        event_type = event.get("type")
+        if not isinstance(event_type, str) or not event_type:
+            raise UnsupportedProviderResponseError(
+                f"Stream event {sequence} must have a non-empty type"
+            )
+        if event_type == "response.output_text.delta":
+            if not isinstance(event.get("delta"), str):
+                raise UnsupportedProviderResponseError(
+                    f"Text delta at stream event {sequence} must be a string"
+                )
+        elif (
+            event_type not in _STREAM_LIFECYCLE_EVENTS
+            and event_type not in _STREAM_TERMINAL_EVENTS
+        ):
+            raise UnsupportedProviderResponseError(
+                f"Unsupported stream event type {event_type!r} at sequence {sequence}"
+            )
+        return event_type
+
+    def _finish_stream(
+        self, event_type: str, event: Mapping[str, Any], partial_text: str
+    ) -> Decision:
+        response = event.get("response")
+        if not isinstance(response, Mapping):
+            raise UnsupportedProviderResponseError(
+                f"{event_type} must contain a response mapping"
+            )
+        status = event_type.removeprefix("response.")
+        if response.get("status") != status:
+            raise UnsupportedProviderResponseError(
+                f"{event_type} must contain a response with status {status!r}"
+            )
+
+        if status == "completed":
+            decision = self.parse_response(response)
+            if isinstance(decision, FinalAnswer) and decision.content != partial_text:
+                raise UnsupportedProviderResponseError(
+                    "Completed response text does not match the published deltas"
+                )
+            return decision
+
+        if status == "incomplete":
+            kind = ModelStreamErrorKind.INCOMPLETE
+            details = response.get("incomplete_details")
+            detail_field = "reason"
+        else:
+            kind = ModelStreamErrorKind.FAILED
+            details = response.get("error")
+            detail_field = "code"
+        detail = details.get(detail_field) if isinstance(details, Mapping) else None
+        message = f"Model stream ended with {event_type}"
+        if isinstance(detail, str) and detail:
+            message += f" ({detail_field}={detail!r})"
+        raise ModelStreamError(
+            message, kind=kind, partial_text=partial_text, retryable=False
+        )
 
     def build_request(
         self,
