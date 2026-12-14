@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -45,6 +47,30 @@ class ModelUsage:
     total_tokens: int
     cached_tokens: int = 0
     reasoning_tokens: int = 0
+
+
+_current_model_usage: ContextVar[list[ModelUsage] | None] = ContextVar(
+    "current_model_usage", default=None
+)
+
+
+@contextmanager
+def capture_model_usage(
+    *, enabled: bool
+) -> Generator[list[ModelUsage] | None, None, None]:
+    """Scope usage collection to one synchronous model turn."""
+    records: list[ModelUsage] | None = [] if enabled else None
+    token = _current_model_usage.set(records)
+    try:
+        yield records
+    finally:
+        _current_model_usage.reset(token)
+
+
+def record_model_usage(usage: ModelUsage) -> None:
+    records = _current_model_usage.get()
+    if records is not None:
+        records.append(usage)
 
 
 @dataclass(frozen=True)

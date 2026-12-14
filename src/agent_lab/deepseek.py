@@ -12,6 +12,8 @@ from typing import Any, Protocol, cast
 
 import openai
 
+from .tracing import ModelUsage, record_model_usage
+
 
 class ProviderErrorKind(StrEnum):
     TIMEOUT = "timeout"
@@ -323,6 +325,17 @@ class DeepSeekResponsesTransport:
             response_id=response_id,
             model=model,
             usage=provider_usage,
+        )
+        record_model_usage(
+            ModelUsage(
+                response_id=record.response_id,
+                model=record.model,
+                input_tokens=provider_usage.input_tokens,
+                output_tokens=provider_usage.output_tokens,
+                total_tokens=provider_usage.total_tokens,
+                cached_tokens=provider_usage.cached_tokens,
+                reasoning_tokens=provider_usage.reasoning_tokens,
+            )
         )
         if self._record_call is not None:
             self._record_call(record)

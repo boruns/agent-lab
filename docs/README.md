@@ -8,11 +8,10 @@
 | 项目 | 内容 |
 | --- | --- |
 | 当前阶段 | 阶段 3：模型 Provider |
-| 当前课程 | [第 15 课：运行状态与完整轨迹](03-providers/15-run-trace.md) |
-| 最近完成 | [第 14 课：流式响应、取消、部分输出和连接中断](03-providers/14-streaming-responses.md) |
-| 已完成 | 第 1～14 课，涵盖 ReAct、可靠工具系统、模型 Provider、工具调用与同步流式响应 |
+| 最近完成 | [第 15 课：运行状态与完整轨迹](03-providers/15-run-trace.md) |
+| 已完成 | 第 1～15 课，涵盖 ReAct、可靠工具系统、模型 Provider、工具调用、流式响应与运行轨迹 |
 | 下一课 | 第 16 课：模型、工具、Token、金额和时间预算 |
-| 后续实战 | [Agent、MCP Server 与 Skill 教程安排](00-overview/curriculum.md#11-后续动手教程) |
+| 课程内实战 | [应用客服 Agent，从席位计算到接入工单 MCP](00-overview/curriculum.md#11-课程内实战应用客服-agent) |
 
 运行当前验收：
 
@@ -23,15 +22,16 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-第 15 课的用例预期停在待实现的轨迹入口。完成练习后用 `uv run pytest` 运行全量测试。
+第 15 课的客服席位计算和权限拒绝示例都已离线跑通。验收覆盖终止快照、模型轮次、工具结果和已观察到的
+Token 用量。[第 15 课验收记录](03-providers/15-run-trace.md#7-验证命令与完成标准)
 
 ## 从哪里开始
 
 1. 先读[系统课程总纲](00-overview/curriculum.md)，了解整体目标和当前阶段；
 2. 查看[项目流程图](00-overview/project-flow.md)，理解当前代码已经形成的完整链路；
 3. 回顾[第 14 课思考题答案](03-providers/14-streaming-responses.md#18-思考题参考答案)，确认如何区分成功、取消和中断；
-4. 跟着[第 15 课计算助手练习](03-providers/15-run-trace.md#2-先运行一个离线计算助手)运行现有 Agent，再补上结构化轨迹；
-5. 开始第 16 课前，先验收第 15 课并回顾思考题。
+4. 运行[第 15 课实战](03-providers/15-run-trace.md#2-运行客服-agent-的席位计算)，分别查看成功与权限拒绝的轨迹。
+5. 开始第 16 课前回顾第 15 课思考题。
 
 ## 目录结构
 
@@ -100,7 +100,7 @@ docs/
 - [第 12 课：Function Calling 与调用关联](03-providers/12-function-calling.md) — 已完成
 - [第 13 课：多个工具调用的顺序与并行策略](03-providers/13-parallel-tool-calls.md) — 已完成
 - [第 14 课：流式响应、取消、部分输出和连接中断](03-providers/14-streaming-responses.md) — 已完成
-- [第 15 课：运行状态与完整轨迹](03-providers/15-run-trace.md) — 进行中
+- [第 15 课：运行状态与完整轨迹](03-providers/15-run-trace.md) — 已完成
 
 ## 文档约定
 

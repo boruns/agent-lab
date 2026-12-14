@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Self
@@ -34,7 +35,19 @@ from .contracts import (
     ToolResult,
 )
 from .registry import RegisteredTool, ToolRegistry, ToolSource
-from .tracing import RunTraceHandler
+from .tracing import (
+    DecisionKind,
+    ModelTurnTrace,
+    ModelUsage,
+    RunEndReason,
+    RunStatus,
+    RunTrace,
+    RunTraceEvent,
+    RunTraceHandler,
+    ToolCallRef,
+    ToolResultTrace,
+    capture_model_usage,
+)
 
 type Deadline = float | None
 
@@ -89,6 +102,58 @@ def _format_tool_result(result: ToolResult) -> str:
     return result.output
 
 
+def _model_turn_trace(
+    step: int, decision: Decision | None, usage: tuple[ModelUsage, ...]
+) -> ModelTurnTrace:
+    """Create a model turn trace from a decision and observed usage."""
+    calls: tuple[ToolCallRef, ...] = ()
+    if isinstance(decision, FinalAnswer):
+        kind = DecisionKind.FINAL_ANSWER
+    elif isinstance(decision, ToolCall):
+        kind = DecisionKind.TOOL_CALL
+        calls = (ToolCallRef(decision.name, decision.call_id),)
+    elif isinstance(decision, ToolCallBatch):
+        kind = DecisionKind.TOOL_CALL_BATCH
+        calls = tuple(ToolCallRef(call.name, call.call_id) for call in decision.calls)
+    else:
+        kind = None
+    return ModelTurnTrace(step=step, decision_kind=kind, calls=calls, usage=usage)
+
+
+def _tool_result_trace(
+    step: int, call: ToolCall, result: ToolResult
+) -> ToolResultTrace:
+    error_kind = result.error.kind if result.error is not None else None
+    return ToolResultTrace(step, ToolCallRef(call.name, call.call_id), error_kind)
+
+
+def _failed_run_trace(error: Exception, events: tuple[RunTraceEvent, ...]) -> RunTrace:
+    if isinstance(error, AgentCancelledError):
+        cause = error.__cause__
+        stream_error_kind = cause.kind if isinstance(cause, ModelStreamError) else None
+        return RunTrace(
+            status=RunStatus.CANCELLED,
+            end_reason=RunEndReason.CANCELLED,
+            events=events,
+            stream_error_kind=stream_error_kind,
+        )
+    if isinstance(error, ModelStreamError):
+        return RunTrace(
+            status=RunStatus.FAILED,
+            end_reason=RunEndReason.MODEL_STREAM_ERROR,
+            events=events,
+            stream_error_kind=error.kind,
+        )
+
+    if isinstance(error, AgentTimeoutError):
+        reason = RunEndReason.TIMEOUT
+    elif isinstance(error, StepLimitExceeded):
+        reason = RunEndReason.STEP_LIMIT
+    else:
+        reason = RunEndReason.ERROR
+    return RunTrace(status=RunStatus.FAILED, end_reason=reason, events=events)
+
+
 class Agent:
     def __init__(
         self,
@@ -135,29 +200,73 @@ class Agent:
         """Run until the model answers or a control boundary stops execution."""
         if timeout is not None and timeout < 0:
             raise ValueError("timeout must not be negative")
-        if on_run_trace is not None:
-            raise NotImplementedError("Implement structured run tracing in lesson 15")
 
+        trace_events: list[RunTraceEvent] | None = (
+            [] if on_run_trace is not None else None
+        )
+        try:
+            result = self._run(
+                question,
+                timeout=timeout,
+                cancellation_token=cancellation_token,
+                on_text_delta=on_text_delta,
+                trace_events=trace_events,
+            )
+        except Exception as error:
+            if on_run_trace is not None:
+                trace = _failed_run_trace(error, tuple(trace_events or ()))
+                # Preserve the run failure if the trace callback also fails.
+                with suppress(Exception):
+                    on_run_trace(trace)
+            raise
+
+        if on_run_trace is not None:
+            on_run_trace(
+                RunTrace(
+                    status=RunStatus.SUCCEEDED,
+                    end_reason=RunEndReason.FINAL_ANSWER,
+                    events=tuple(trace_events or ()),
+                )
+            )
+        return result
+
+    def _run(
+        self,
+        question: str,
+        *,
+        timeout: float | None,
+        cancellation_token: CancellationToken | None,
+        on_text_delta: TextDeltaHandler | None,
+        trace_events: list[RunTraceEvent] | None,
+    ) -> RunResult:
         deadline = None if timeout is None else self._clock() + timeout
         self._raise_if_stopped(deadline, cancellation_token)
 
         history: list[Message] = [Message(role="user", content=question)]
 
         # agent 最多循环次数
-        for step in range(self._max_steps):
+        for step in range(1, self._max_steps + 1):
             self._raise_if_stopped(deadline, cancellation_token)
-            # 如果 on_text_delta 为 None，则使用普通的 decide 方法，否则使用 decide_streaming 方法
-            if on_text_delta is None:
-                decision = self._model.decide(
-                    history,
-                    self._tool_registry.definitions(),
-                )
-            else:
-                decision = self._decide_streaming(
-                    history,
-                    on_text_delta,
-                    cancellation_token,
-                )
+            decision: Decision | None = None
+
+            with capture_model_usage(enabled=trace_events is not None) as usage:
+                try:
+                    if on_text_delta is None:
+                        decision = self._model.decide(
+                            history,
+                            self._tool_registry.definitions(),
+                        )
+                    else:
+                        decision = self._decide_streaming(
+                            history,
+                            on_text_delta,
+                            cancellation_token,
+                        )
+                finally:
+                    if trace_events is not None:
+                        trace_events.append(
+                            _model_turn_trace(step, decision, tuple(usage or ()))
+                        )
             self._raise_if_stopped(deadline, cancellation_token)
 
             # 如果已经完成了任务，直接返回
@@ -165,7 +274,7 @@ class Agent:
                 history.append(Message(role="assistant", content=decision.content))
                 return RunResult(
                     answer=decision.content,
-                    steps=step + 1,
+                    steps=step,
                     messages=tuple(history),
                 )
             if isinstance(decision, ToolCallBatch):
@@ -174,6 +283,8 @@ class Agent:
                     decision,
                     deadline,
                     cancellation_token,
+                    step=step,
+                    trace_events=trace_events,
                 )
                 continue
             # 如果需要调用 Tool ，则开始执行 ToolCall
@@ -241,6 +352,8 @@ class Agent:
                         registerd.public_name,
                         tool_result,
                     )
+                if trace_events is not None:
+                    trace_events.append(_tool_result_trace(step, decision, tool_result))
 
         raise StepLimitExceeded("Step limit exceeded")
 
@@ -273,6 +386,9 @@ class Agent:
         decision: ToolCallBatch,
         deadline: Deadline,
         cancellation_token: CancellationToken | None,
+        *,
+        step: int,
+        trace_events: list[RunTraceEvent] | None,
     ) -> None:
         """Preflight, execute, and record one ordered tool-call batch."""
         self._raise_if_stopped(deadline, cancellation_token)
@@ -385,6 +501,8 @@ class Agent:
                     call_id=call.call_id,
                 )
             )
+            if trace_events is not None:
+                trace_events.append(_tool_result_trace(step, call, result))
 
     def _execute_prepared_calls_sequentially(
         self,

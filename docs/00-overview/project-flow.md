@@ -1,10 +1,9 @@
 # Agent Lab 项目流程图
 
 > **文档类型**：当前实现的端到端运行视图
-> **已验收范围**：第 1～14 课
-> **当前脚手架**：第 15 课运行状态与完整轨迹
-> **最后核验日期**：2026-12-07
-> **导航**：[文档中心](../README.md) · [课程总纲](curriculum.md) · [当前课程](../03-providers/15-run-trace.md) · [最近验收](../03-providers/14-streaming-responses.md#16-验收记录)
+> **已验收范围**：第 1～15 课
+> **最后核验日期**：2026-12-14
+> **导航**：[文档中心](../README.md) · [课程总纲](curriculum.md) · [最近验收](../03-providers/15-run-trace.md#7-验证命令与完成标准)
 
 ## 1. 如何阅读这份图
 
@@ -14,9 +13,8 @@
 - 完整的未来课序以[系统课程总纲](curriculum.md)为准；
 - 每次课程完成验收后，先更新这里，再开始下一课。
 
-2026-12-07 开始第 15 课前复验了第 1～14 课。当前可用路径仍返回 `RunResult` 或抛出既有错误。
-第 15 课已定义轨迹类型和可选的 `on_run_trace` 入口，传入它会停在 `NotImplementedError`。
-运行轨迹接入属于[第 15 课练习](../03-providers/15-run-trace.md)，以下主路径对应已验收代码。
+第 15 课通过离线验收。主图展示既有模型与工具循环，第 2.1 节展示 Agent 如何在同一条路径上收集并交付
+终止快照。[第 15 课客服实例](../03-providers/15-run-trace.md#2-运行客服-agent-的席位计算)
 
 当前代码中各层职责：
 
@@ -26,7 +24,7 @@
 | Agent/Harness | 选择 `decide` 或 `decide_stream`，控制循环、权限、确认、工具执行和最终历史 |
 | Adapter | 组装请求、校验流式事件并发布文本增量，用完整响应解析项目 `Decision` |
 | Transport | 持有 SDK Client，管理 HTTP 超时和流的关闭，归一化 SDK 对象并记录用量 |
-| Host | 接收 `on_text_delta` 文本回调并显示进度，可通过 `CancellationToken` 请求取消 |
+| Host | 可通过 `on_text_delta` 显示文本进度，通过 `on_run_trace` 接收终止快照，通过 `CancellationToken` 请求取消 |
 | Tool Registry | 拥有工具公开名称、Schema Validator、解析和生命周期 |
 | 工具 | 执行一个经过 Harness 允许的动作并返回 `ToolResult` |
 | 外部环境 | DeepSeek API、文件、网络服务或其他真正被工具影响的系统 |
@@ -82,6 +80,26 @@ flowchart TD
 模型只提出动作，Agent/Harness 才拥有执行权。工具结果无论成功还是预期失败，都会作为下一轮模型
 输入的一部分；最终回答出现后循环结束。
 
+### 2.1 可选的运行轨迹
+
+```mermaid
+flowchart TD
+    RUN[Agent.run] --> VALID{timeout 为负数?}
+    VALID -- 是 --> INPUT_ERROR[抛出 ValueError]
+    VALID -- 否 --> PREPARE[传入 on_run_trace 时创建事件列表]
+    PREPARE --> CORE[Agent._run 执行模型与工具循环]
+    CORE --> OUTCOME{_run 返回结果或抛出普通异常}
+    OUTCOME -- 传入回调 --> SNAPSHOT[将已记录事件组成 RunTrace]
+    OUTCOME -- 省略回调 --> FINISH[返回 RunResult 或传播原异常]
+    SNAPSHOT --> CALLBACK[调用一次 on_run_trace]
+    CALLBACK --> FINISH
+    CALLBACK -. 核心运行成功且回调抛出异常 .-> CALLBACK_ERROR[传播回调异常]
+```
+
+Agent 在模型派发结束时记录轮次和工具提议，在工具结果写入历史后记录结果。并行批次沿用主线程的
+历史归并顺序。Transport 验证的用量随所属模型轮次进入快照，解析失败时也保留已收到的记录。核心运行和
+回调都抛出普通异常时，Agent 保留核心运行的原异常。
+
 ## 3. Provider 与 Transport 边界
 
 ### 3.1 非流式响应
@@ -100,7 +118,7 @@ flowchart LR
     API --> SDK_OBJECT[SDK Response 对象]
     SDK_OBJECT --> DUMP[model_dump mode=json]
     DUMP --> VALIDATE[验证 id、model 与 usage]
-    VALIDATE --> RECORD[可选 record_call 回调]
+    VALIDATE --> RECORD[按需记录当前轮用量和调用 record_call]
     RECORD --> RESPONSE[普通响应 Mapping]
     RESPONSE --> PARSE[DeepSeekResponsesAdapter.parse_response]
 
